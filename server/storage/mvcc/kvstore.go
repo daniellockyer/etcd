@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -500,12 +501,34 @@ func restoreIntoIndex(lg *zap.Logger, idx index) (chan<- revKeyValue, <-chan int
 	return rkvc, revc
 }
 
+// unmarshalRestoreKV skips the value payload, which the index and lease
+// restoration never use. Decode both sides since fields such as lease can
+// follow the value, and protobuf does not require a particular field order.
+func unmarshalRestoreKV(data []byte, kv *mvccpb.KeyValue) error {
+	const valueField = 5 // mvccpb.KeyValue.value
+	for off := 0; off < len(data); {
+		num, typ, n := protowire.ConsumeField(data[off:])
+		if n < 0 {
+			// Leave malformed input to the normal decoder.
+			break
+		}
+		if num == valueField && typ == protowire.BytesType {
+			if err := proto.Unmarshal(data[:off], kv); err != nil || off+n == len(data) {
+				return err
+			}
+			return proto.UnmarshalOptions{Merge: true}.Unmarshal(data[off+n:], kv)
+		}
+		off += n
+	}
+	return proto.Unmarshal(data, kv)
+}
+
 func restoreChunk(lg *zap.Logger, kvc chan<- revKeyValue, keys, vals [][]byte, keyToLease map[string]lease.LeaseID) {
 	for i, key := range keys {
 		rkv := revKeyValue{key: key}
 
 		kv := &mvccpb.KeyValue{}
-		if err := proto.Unmarshal(vals[i], kv); err != nil {
+		if err := unmarshalRestoreKV(vals[i], kv); err != nil {
 			lg.Fatal("failed to unmarshal mvccpb.KeyValue", zap.Error(err))
 		}
 		rkv.kv = kv
