@@ -369,6 +369,34 @@ func TestHasRole(t *testing.T) {
 	require.Falsef(t, hr, "expected user not found got true")
 }
 
+func TestCheckLeaseKeys(t *testing.T) {
+	as, teardown := setupAuthStore(t)
+	defer teardown(t)
+	_, err := as.RoleGrantPermission(&pb.AuthRoleGrantPermissionRequest{
+		Name: "role-test",
+		Perm: &authpb.Permission{PermType: authpb.Permission_WRITE, Key: []byte("a"), RangeEnd: []byte("d")},
+	})
+	require.NoError(t, err)
+	_, err = as.UserGrantRole(&pb.AuthUserGrantRoleRequest{User: "foo", Role: "role-test"})
+	require.NoError(t, err)
+
+	ai := &AuthInfo{Username: "foo", Revision: as.Revision()}
+	wrapped := struct{ AuthStore }{as}
+	for _, store := range []AuthStore{as, wrapped} {
+		require.NoError(t, CheckLeaseKeys(store, ai, []string{"a", "b", "c"}))
+		require.ErrorIs(t, CheckLeaseKeys(store, ai, []string{"a", "d", "b"}), ErrPermissionDenied)
+		require.ErrorIs(t, CheckLeaseKeys(store, ai, []string{"a", "b", "d"}), ErrPermissionDenied)
+		require.NoError(t, CheckLeaseKeys(store, &AuthInfo{}, nil))
+		require.ErrorIs(t, CheckLeaseKeys(store, &AuthInfo{}, []string{"a"}), ErrUserEmpty)
+		require.ErrorIs(t, CheckLeaseKeys(store, &AuthInfo{Username: "foo", Revision: ai.Revision - 1}, []string{"a"}), ErrAuthOldRevision)
+	}
+	_, err = as.UserRevokeRole(&pb.AuthUserRevokeRoleRequest{Name: "foo", Role: "role-test"})
+	require.NoError(t, err)
+	require.ErrorIs(t, CheckLeaseKeys(as, ai, []string{"a"}), ErrAuthOldRevision)
+	ai.Revision = as.Revision()
+	require.ErrorIs(t, CheckLeaseKeys(as, ai, []string{"a"}), ErrPermissionDenied)
+}
+
 func TestIsOpPermitted(t *testing.T) {
 	as, tearDown := setupAuthStore(t)
 	defer tearDown(t)

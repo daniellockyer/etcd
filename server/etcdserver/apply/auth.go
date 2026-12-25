@@ -211,12 +211,7 @@ func checkLeasePutsKeys(as auth.AuthStore, ai *auth.AuthInfo, l *lease.Lease) er
 		return nil
 	}
 
-	for _, key := range l.Keys() {
-		if err := as.IsPutPermitted(ai, []byte(key)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return auth.CheckLeaseKeys(as, ai, l.Keys())
 }
 
 func (aa *authApplierV3) UserGet(r *pb.AuthUserGetRequest) (*pb.AuthUserGetResponse, error) {
