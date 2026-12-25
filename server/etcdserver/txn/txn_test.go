@@ -239,6 +239,32 @@ func TestCheckTxn(t *testing.T) {
 	}
 }
 
+func TestTxnPutPrevKV(t *testing.T) {
+	s, lessor := setup(t, testSetup{})
+	key := []byte("key")
+	request := &pb.PutRequest{Key: key, Value: []byte("first"), PrevKv: true}
+	rt := &pb.TxnRequest{Success: []*pb.RequestOp{{
+		Request: &pb.RequestOp_RequestPut{RequestPut: request},
+	}}}
+	run := func() *mvccpb.KeyValue {
+		t.Helper()
+		resp, _, err := Txn(t.Context(), zaptest.NewLogger(t), rt, true, s, lessor, false)
+		require.NoError(t, err)
+		return resp.Responses[0].GetResponsePut().PrevKv
+	}
+	require.Nil(t, run())
+	request.IgnoreLease = true
+	request.Value = []byte("second")
+	require.Equal(t, []byte("first"), run().GetValue())
+	request.IgnoreLease = false
+	request.IgnoreValue = true
+	request.Value = nil
+	require.Equal(t, []byte("second"), run().GetValue())
+	request.IgnoreValue = false
+	request.Value = []byte("third")
+	require.Equal(t, []byte("second"), run().GetValue())
+}
+
 func TestCheckPut(t *testing.T) {
 	for _, tc := range putTestCases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -68,12 +68,20 @@ func put(ctx context.Context, txnWrite mvcc.TxnWrite, p *pb.PutRequest, prevKV *
 	return resp
 }
 
-func checkPut(trace *traceutil.Trace, txnWrite mvcc.ReadView, lessor lease.Lessor, p *pb.PutRequest) error {
+func checkPut(rv mvcc.ReadView, lessor lease.Lessor, p *pb.PutRequest) error {
 	err := checkLease(lessor, p)
 	if err != nil {
 		return err
 	}
-	_, err = checkAndGetPrevKV(trace, txnWrite, p)
+	// PrevKv only affects the response. Execution reads the previous KV;
+	// validation only needs to check existence for the ignore flags.
+	if !p.IgnoreValue && !p.IgnoreLease {
+		return nil
+	}
+	result, err := rv.Range(context.TODO(), p.Key, nil, mvcc.RangeOptions{CountOnly: true})
+	if err == nil && result.Count == 0 {
+		return errors.ErrKeyNotFound
+	}
 	return err
 }
 
