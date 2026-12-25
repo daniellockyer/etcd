@@ -857,7 +857,38 @@ func (as *authStore) RoleGrantPermission(r *pb.AuthRoleGrantPermissionRequest) (
 }
 
 func (as *authStore) isOpPermitted(userName string, revision uint64, key, rangeEnd []byte, permTyp authpb.Permission_Type) error {
-	// TODO(mitake): this function would be costly so we need a caching mechanism
+	return as.checkUserPermissions(userName, revision, key, func() bool {
+		return as.isRangeOpPermitted(userName, key, rangeEnd, permTyp)
+	})
+}
+
+// CheckLeaseKeys checks write permission on every key attached to a lease.
+// During apply the user and auth revision are the same for all keys.
+func CheckLeaseKeys(store AuthStore, ai *AuthInfo, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	as, ok := store.(*authStore)
+	if !ok {
+		// Respect custom permission checks on other AuthStore implementations.
+		for _, key := range keys {
+			if err := store.IsPutPermitted(ai, []byte(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return as.checkUserPermissions(ai.Username, ai.Revision, []byte(keys[0]), func() bool {
+		for _, key := range keys {
+			if !as.isRangeOpPermitted(ai.Username, []byte(key), nil, authpb.Permission_WRITE) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func (as *authStore) checkUserPermissions(userName string, revision uint64, key []byte, permitted func() bool) error {
 	if !as.IsAuthEnabled() {
 		return nil
 	}
@@ -891,7 +922,7 @@ func (as *authStore) isOpPermitted(userName string, revision uint64, key, rangeE
 		return nil
 	}
 
-	if as.isRangeOpPermitted(userName, key, rangeEnd, permTyp) {
+	if permitted() {
 		return nil
 	}
 
