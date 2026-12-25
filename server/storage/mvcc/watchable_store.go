@@ -234,16 +234,17 @@ func (s *watchableStore) syncWatchersLoop() {
 		s.mu.RUnlock()
 
 		unsyncedWatchers := 0
+		var more bool
 		if lastUnsyncedWatchers > 0 {
-			unsyncedWatchers = s.syncWatchers()
+			unsyncedWatchers, more = s.syncWatchers()
 		}
 		syncDuration := time.Since(st)
 
 		delayTicker.Reset(watchResyncPeriod)
 		// more work pending?
-		if unsyncedWatchers != 0 && lastUnsyncedWatchers > unsyncedWatchers {
+		if unsyncedWatchers != 0 && (more || lastUnsyncedWatchers > unsyncedWatchers) {
 			// be fair to other store operations by yielding time taken
-			delayTicker.Reset(syncDuration)
+			delayTicker.Reset(max(syncDuration, time.Millisecond))
 		}
 
 		select {
@@ -344,13 +345,13 @@ func (s *watchableStore) moveVictims() (moved int) {
 //  2. iterate over the set to get the minimum revision and remove compacted watchers
 //  3. use minimum revision to get all key-value pairs and send those events to watchers
 //  4. remove synced watchers in set from unsynced group and move to synced group
-func (s *watchableStore) syncWatchers() int {
+func (s *watchableStore) syncWatchers() (remaining int, more bool) {
 	// gofail: var beforeSyncWatchers struct{}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.unsynced.size() == 0 {
-		return 0
+		return 0, false
 	}
 
 	s.store.revMu.RLock()
@@ -397,7 +398,9 @@ func (s *watchableStore) syncWatchers() int {
 			victims[w] = eb
 		} else {
 			if eb.moreRev != 0 {
-				// stay unsynced; more to read
+				// A delivered batch can make progress without reducing
+				// the watcher count. Schedule the next batch promptly.
+				more = true
 				continue
 			}
 			s.synced.add(w)
@@ -412,7 +415,7 @@ func (s *watchableStore) syncWatchers() int {
 	}
 	slowWatcherGauge.Set(float64(s.unsynced.size() + vsz))
 
-	return s.unsynced.size()
+	return s.unsynced.size(), more
 }
 
 // rangeEvents returns events in range [minRev, maxRev).
