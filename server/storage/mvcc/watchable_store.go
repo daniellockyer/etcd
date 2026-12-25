@@ -468,27 +468,49 @@ func kvsToEvents(lg *zap.Logger, c contains, revs, vals [][]byte) (evs []*mvccpb
 // notify notifies the fact that given event at the given rev just happened to
 // watchers that watch on the key of the event.
 func (s *watchableStore) notify(rev int64, evs []*mvccpb.Event) {
-	victim := make(watcherBatch)
-	for w, eb := range newWatcherBatch(&s.synced, evs) {
-		if eb.revs != 1 {
-			s.store.lg.Panic(
-				"unexpected multiple revisions in watch notification",
-				zap.Int("number-of-revisions", eb.revs),
-			)
-		}
-		if w.send(WatchResponse{WatchID: w.id, Events: eb.evs, Revision: rev}) {
-			pendingEventsGauge.Add(float64(len(eb.evs)))
+	if s.synced.size() == 0 {
+		return
+	}
+	var victim watcherBatch
+	send := func(w *watcher, events []*mvccpb.Event) {
+		if w.send(WatchResponse{WatchID: w.id, Events: events, Revision: rev}) {
+			pendingEventsGauge.Add(float64(len(events)))
 		} else {
 			// move slow watcher to victims
 			w.victim = true
-			victim[w] = eb
-			s.synced.delete(w)
+			if victim == nil {
+				victim = make(watcherBatch)
+			}
+			victim[w] = &eventBatch{evs: events, revs: 1}
 			slowWatcherGauge.Inc()
 		}
 		// always update minRev
 		// in case 'send' returns true and watcher stays synced, this is needed for Restore when all watchers become unsynced
 		// in case 'send' returns false, this is needed for syncWatchers
 		w.minRev = rev + 1
+	}
+	if len(evs) == 1 {
+		// A single event needs no grouping by watcher.
+		ev := evs[0]
+		for w := range s.synced.watchersForKey(string(ev.Kv.Key)) {
+			if ev.Kv.ModRevision >= w.minRev {
+				send(w, []*mvccpb.Event{copyWatchEvent(ev)})
+			}
+		}
+	} else {
+		for w, eb := range newWatcherBatch(&s.synced, evs) {
+			if eb.revs != 1 {
+				s.store.lg.Panic(
+					"unexpected multiple revisions in watch notification",
+					zap.Int("number-of-revisions", eb.revs),
+				)
+			}
+			send(w, eb.evs)
+		}
+	}
+	// Removing a range can rebalance the tree being visited above.
+	for w := range victim {
+		s.synced.delete(w)
 	}
 	s.addVictim(victim)
 }

@@ -16,6 +16,7 @@ package mvcc
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -312,11 +313,11 @@ func TestSyncWatchers(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	assert.Empty(t, s.synced.watcherSetByKey(string(testKey)))
-	assert.Len(t, s.unsynced.watcherSetByKey(string(testKey)), watcherN)
+	assert.Empty(t, slices.Collect(s.synced.watchersForKey(string(testKey))))
+	assert.Len(t, slices.Collect(s.unsynced.watchersForKey(string(testKey))), watcherN)
 	s.syncWatchers()
-	assert.Len(t, s.synced.watcherSetByKey(string(testKey)), watcherN)
-	assert.Empty(t, s.unsynced.watcherSetByKey(string(testKey)))
+	assert.Len(t, slices.Collect(s.synced.watchersForKey(string(testKey))), watcherN)
+	assert.Empty(t, slices.Collect(s.unsynced.watchersForKey(string(testKey))))
 
 	require.Len(t, w.(*watchStream).ch, watcherN)
 	for i := 0; i < watcherN; i++ {
@@ -865,6 +866,59 @@ func TestNewMapwatcherToEventMap(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestNotifyOverlappingWatches(t *testing.T) {
+	s := &watchableStore{synced: newWatcherGroup()}
+	key := []byte("foo")
+	ch := make(chan WatchResponse, 2)
+	s.synced.add(&watcher{key: key, ch: ch})
+	s.synced.add(&watcher{key: []byte("f"), end: []byte("g"), ch: ch})
+	for _, start := range []string{"a", "b", "c", "d", "e"} {
+		s.synced.add(&watcher{key: []byte(start), end: []byte("z"), ch: make(chan WatchResponse)})
+	}
+	ev := &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: key, ModRevision: 2}}
+	s.notify(2, []*mvccpb.Event{ev})
+	defer pendingEventsGauge.Sub(2)
+	defer slowWatcherGauge.Sub(5)
+	require.Len(t, ch, 2)
+	first, second := <-ch, <-ch
+	require.NotSame(t, first.Events[0], second.Events[0])
+	require.Len(t, s.victims, 1)
+	require.Len(t, s.victims[0], 5)
+	require.Len(t, slices.Collect(s.synced.watchersForKey(string(key))), 2)
+}
+
+func TestNotifySingleEvent(t *testing.T) {
+	s := &watchableStore{synced: newWatcherGroup()}
+	ch := make(chan WatchResponse, 2)
+	ready := &watcher{key: []byte("a"), end: []byte("b"), ch: ch, minRev: 5}
+	blocked := &watcher{key: ready.key, end: ready.end, ch: make(chan WatchResponse)}
+	future := &watcher{key: ready.key, end: ready.end, ch: ch, minRev: 7}
+	for _, w := range []*watcher{ready, blocked, future} {
+		s.synced.add(w)
+	}
+
+	ev := &mvccpb.Event{Type: mvccpb.Event_DELETE, Kv: &mvccpb.KeyValue{Key: []byte("ab"), ModRevision: 5}}
+	s.notify(5, []*mvccpb.Event{ev})
+	require.Len(t, ch, 1)
+	wr := <-ch
+	defer pendingEventsGauge.Dec()
+	require.Len(t, wr.Events, 1)
+	require.Empty(t, cmp.Diff(ev, wr.Events[0], protocmp.Transform()))
+	require.Equal(t, int64(6), ready.minRev)
+	require.Equal(t, int64(7), future.minRev)
+	require.Equal(t, int64(6), blocked.minRev)
+	require.True(t, blocked.victim)
+	defer slowWatcherGauge.Dec()
+	require.NotContains(t, s.synced.watchers, blocked)
+	require.Len(t, s.victims, 1)
+	batch := s.victims[0][blocked]
+	require.NotNil(t, batch)
+	require.Equal(t, 1, batch.revs)
+	require.Len(t, batch.evs, 1)
+	require.NotSame(t, wr.Events[0], batch.evs[0])
+	require.Empty(t, cmp.Diff(ev, batch.evs[0], protocmp.Transform()))
 }
 
 // TestWatchVictims tests that watchable store delivers watch events
