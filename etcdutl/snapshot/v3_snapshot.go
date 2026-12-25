@@ -310,22 +310,11 @@ func (s *v3Manager) Restore(cfg RestoreConfig) error {
 		zap.Uint64("initial-memory-map-size", s.initialMmapSize),
 	)
 
-	if err = s.saveDB(); err != nil {
+	if err = s.copyAndVerifyDB(); err != nil {
 		return err
 	}
 
-	if cfg.MarkCompacted && cfg.RevisionBump > 0 {
-		if err = s.modifyLatestRevision(cfg.RevisionBump); err != nil {
-			return err
-		}
-	}
-
-	hardstate, err := s.saveWALAndSnap()
-	if err != nil {
-		return err
-	}
-
-	if err := s.updateCIndex(hardstate.GetCommit(), hardstate.GetTerm()); err != nil {
+	if err = s.restoreDataDir(cfg); err != nil {
 		return err
 	}
 
@@ -349,34 +338,37 @@ func (s *v3Manager) outDbPath() string {
 	return filepath.Join(s.snapDir, "db")
 }
 
-// saveDB copies the database snapshot to the snapshot directory
-func (s *v3Manager) saveDB() error {
-	err := s.copyAndVerifyDB()
-	if err != nil {
-		return err
-	}
-
+// Reuse the backend across restore steps: opening it can rebuild the entire
+// bbolt freelist. Close it before verification reopens the data directory.
+func (s *v3Manager) restoreDataDir(cfg RestoreConfig) error {
 	be := backend.NewDefaultBackend(s.lg, s.outDbPath(), backend.WithMmapSize(s.initialMmapSize))
 	defer be.Close()
 
-	err = schema.NewMembershipBackend(s.lg, be).TrimMembershipFromBackend()
+	if err := schema.NewMembershipBackend(s.lg, be).TrimMembershipFromBackend(); err != nil {
+		return err
+	}
+	be.ForceCommit()
+
+	if cfg.MarkCompacted && cfg.RevisionBump > 0 {
+		if err := s.modifyLatestRevision(be.BatchTx(), cfg.RevisionBump); err != nil {
+			return err
+		}
+		be.ForceCommit()
+	}
+
+	hardstate, err := s.saveWALAndSnap(be)
 	if err != nil {
 		return err
 	}
+	be.ForceCommit()
 
+	cindex.UpdateConsistentIndexForce(be.BatchTx(), hardstate.GetCommit(), hardstate.GetTerm())
 	return nil
 }
 
 // modifyLatestRevision can increase the latest revision by the given amount and sets the scheduled compaction
 // to that revision so that the server will consider this revision compacted.
-func (s *v3Manager) modifyLatestRevision(bumpAmount uint64) error {
-	be := backend.NewDefaultBackend(s.lg, s.outDbPath())
-	defer func() {
-		be.ForceCommit()
-		be.Close()
-	}()
-
-	tx := be.BatchTx()
+func (s *v3Manager) modifyLatestRevision(tx backend.BatchTx, bumpAmount uint64) error {
 	tx.LockOutsideApply()
 	defer tx.Unlock()
 
@@ -505,14 +497,12 @@ func (s *v3Manager) copyAndVerifyDB() error {
 // saveWALAndSnap creates a WAL for the initial cluster
 //
 // TODO: This code ignores learners !!!
-func (s *v3Manager) saveWALAndSnap() (*raftpb.HardState, error) {
+func (s *v3Manager) saveWALAndSnap(be backend.Backend) (*raftpb.HardState, error) {
 	if err := fileutil.CreateDirAll(s.lg, s.walDir); err != nil {
 		return nil, err
 	}
 
 	// add members again to persist them to the backend we create.
-	be := backend.NewDefaultBackend(s.lg, s.outDbPath(), backend.WithMmapSize(s.initialMmapSize))
-	defer be.Close()
 	s.cl.SetBackend(schema.NewMembershipBackend(s.lg, be))
 	for _, m := range s.cl.Members() {
 		s.cl.AddMember(m, true)
@@ -575,12 +565,4 @@ func (s *v3Manager) saveWALAndSnap() (*raftpb.HardState, error) {
 	}
 	snapshot := walpb.Snapshot{Index: new(commit), Term: new(term), ConfState: confState}
 	return &hardState, w.SaveSnapshot(&snapshot)
-}
-
-func (s *v3Manager) updateCIndex(commit uint64, term uint64) error {
-	be := backend.NewDefaultBackend(s.lg, s.outDbPath(), backend.WithMmapSize(s.initialMmapSize))
-	defer be.Close()
-
-	cindex.UpdateConsistentIndexForce(be.BatchTx(), commit, term)
-	return nil
 }
