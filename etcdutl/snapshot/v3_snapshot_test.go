@@ -27,11 +27,48 @@ import (
 
 	"go.etcd.io/bbolt"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/client/pkg/v3/verify"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver"
+	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 	"go.etcd.io/etcd/server/v3/storage/schema"
 )
+
+func TestRestoreWithRevisionBumpAndVerification(t *testing.T) {
+	src := createDB(t, insertKeys(t, 3, 100))
+	dst := t.TempDir()
+	lg := zap.NewNop()
+	// Verification reopens the backend and compares the persisted index
+	// and term against the newly written WAL.
+	defer verify.EnableVerifications("storage_wal")()
+	err := NewV3(lg).Restore(RestoreConfig{
+		SnapshotPath:   src,
+		SkipHashCheck:  true, // createDB returns the backend file directly.
+		OutputDataDir:  dst,
+		Name:           "restored",
+		InitialCluster: "restored=http://localhost:2380",
+		PeerURLs:       []string{"http://localhost:2380"},
+		RevisionBump:   1000,
+		MarkCompacted:  true,
+	})
+	require.NoError(t, err)
+
+	be := backend.NewDefaultBackend(lg, filepath.Join(dst, "member", "snap", "db"))
+	defer be.Close()
+	members, removed := schema.NewMembershipBackend(lg, be).MustReadMembersFromBackend()
+	require.Empty(t, removed)
+	require.Len(t, members, 1)
+	for _, m := range members {
+		require.Equal(t, "restored", m.Name)
+	}
+	tx := be.ReadTx()
+	tx.RLock()
+	defer tx.RUnlock()
+	rev, found := mvcc.UnsafeReadScheduledCompact(tx)
+	require.True(t, found)
+	require.Equal(t, int64(1004), rev)
+}
 
 // TestSnapshotStatus is the happy case.
 // It inserts pre-defined number of keys and asserts the output hash of status command.
