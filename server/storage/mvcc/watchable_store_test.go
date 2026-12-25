@@ -691,6 +691,33 @@ func readEventsForSecond(t *testing.T, ws <-chan WatchResponse) []*mvccpb.Event 
 	}
 }
 
+func TestSyncWatchersReportsPendingBatch(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := newWatchableStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer cleanup(s, b)
+
+	key := []byte("key")
+	for range watchBatchMaxRevs + 1 {
+		s.Put(key, key, lease.NoLease)
+	}
+	w := s.NewWatchStream()
+	defer w.Close()
+	_, err := w.Watch(t.Context(), 0, key, nil, 1)
+	require.NoError(t, err)
+
+	remaining, more := s.syncWatchers()
+	require.Equal(t, 1, remaining)
+	require.True(t, more)
+	require.Len(t, (<-w.Chan()).Events, watchBatchMaxRevs)
+
+	remaining, more = s.syncWatchers()
+	require.Zero(t, remaining)
+	require.False(t, more)
+	last := (<-w.Chan()).Events
+	require.Len(t, last, 1)
+	require.Equal(t, int64(watchBatchMaxRevs+2), last[0].Kv.ModRevision)
+}
+
 // TestWatchBatchUnsynced tests batching on unsynced watchers
 func TestWatchBatchUnsynced(t *testing.T) {
 	tcs := []struct {
