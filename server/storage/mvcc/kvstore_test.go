@@ -167,7 +167,6 @@ func TestStorePut(t *testing.T) {
 			t.Errorf("#%d: tx action = %+v, want %+v", i, g, wact)
 		}
 		wact = []testutil.Action{
-			{Name: "get", Params: []any{[]byte("foo"), tt.rev.Main}},
 			{Name: "put", Params: []any{[]byte("foo"), tt.wputrev}},
 		}
 		if g := fi.Action(); !reflect.DeepEqual(g, wact) {
@@ -1088,8 +1087,13 @@ func (i *fakeIndex) Range(key, end []byte, atRev int64, limit int, withTotalCoun
 	return r.keys, r.revs, r.creates, r.versions, r.total
 }
 
-func (i *fakeIndex) Put(key []byte, rev Revision) {
+func (i *fakeIndex) Put(key []byte, rev Revision) (Revision, int64) {
 	i.Recorder.Record(testutil.Action{Name: "put", Params: []any{key, rev}})
+	prev := <-i.indexGetRespc
+	if prev.err != nil {
+		return rev, 1
+	}
+	return prev.created, prev.ver + 1
 }
 
 func (i *fakeIndex) Tombstone(key []byte, rev Revision) error {

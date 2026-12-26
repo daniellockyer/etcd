@@ -225,26 +225,23 @@ func (tw *storeTxnWrite) End() {
 
 func (tw *storeTxnWrite) put(key, value []byte, leaseID lease.LeaseID) {
 	modRev := tw.beginRev + 1
-	createdRev := modRev
+	idxRev := Revision{Main: modRev, Sub: int64(len(tw.changes))}
+	// Writes are serialized by the batch transaction. Other readers stay
+	// at the published revision until End, so the new revision is hidden
+	// while we encode and store its value.
+	created, ver := tw.s.kvindex.Put(key, idxRev)
 	oldLease := lease.NoLease
-
-	// if the key exists before, use its previous created and
-	// get its previous leaseID
-	_, created, ver, err := tw.s.kvindex.Get(key, tw.queryRev())
-	if err == nil {
-		createdRev = created.Main
+	if ver > 1 {
 		oldLease = tw.s.le.GetLease(lease.LeaseItem{Key: string(key)})
 		tw.trace.Step("get key's previous created_revision and leaseID")
 	}
 	ibytes := NewRevBytes()
-	idxRev := Revision{Main: modRev, Sub: int64(len(tw.changes))}
 	ibytes = RevToBytes(idxRev, ibytes)
 
-	ver = ver + 1
 	kv := &mvccpb.KeyValue{
 		Key:            key,
 		Value:          value,
-		CreateRevision: createdRev,
+		CreateRevision: created.Main,
 		ModRevision:    modRev,
 		Version:        ver,
 		Lease:          int64(leaseID),
@@ -260,7 +257,6 @@ func (tw *storeTxnWrite) put(key, value []byte, leaseID lease.LeaseID) {
 
 	tw.trace.Step("marshal mvccpb.KeyValue")
 	tw.tx.UnsafeSeqPut(schema.Key, ibytes, d)
-	tw.s.kvindex.Put(key, idxRev)
 	tw.changes = append(tw.changes, kv)
 	tw.trace.Step("store kv pair into bolt db")
 

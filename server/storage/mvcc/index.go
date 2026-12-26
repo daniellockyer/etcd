@@ -26,7 +26,7 @@ type index interface {
 	Range(key, end []byte, atRev int64, limit int, withTotalCount bool) (keys [][]byte, modifies, creates []Revision, versions []int64, totalCount int)
 	Revisions(key, end []byte, atRev int64, limit int, withTotalCount bool) ([]Revision, int)
 	CountRevisions(key, end []byte, atRev int64) int
-	Put(key []byte, rev Revision)
+	Put(key []byte, rev Revision) (created Revision, version int64)
 	Tombstone(key []byte, rev Revision) error
 	Compact(rev int64) map[Revision]struct{}
 	Keep(rev int64) map[Revision]struct{}
@@ -50,18 +50,19 @@ func newTreeIndex(lg *zap.Logger) index {
 	}
 }
 
-func (ti *treeIndex) Put(key []byte, rev Revision) {
+// Put returns the creation revision and version of the updated generation.
+func (ti *treeIndex) Put(key []byte, rev Revision) (created Revision, version int64) {
 	keyi := &keyIndex{key: key}
 
 	ti.Lock()
 	defer ti.Unlock()
 	okeyi, ok := ti.tree.Get(keyi)
 	if !ok {
-		keyi.put(ti.lg, rev.Main, rev.Sub)
+		created, version = keyi.put(ti.lg, rev.Main, rev.Sub)
 		ti.tree.ReplaceOrInsert(keyi)
-		return
+		return created, version
 	}
-	okeyi.put(ti.lg, rev.Main, rev.Sub)
+	return okeyi.put(ti.lg, rev.Main, rev.Sub)
 }
 
 func (ti *treeIndex) Get(key []byte, atRev int64) (modified, created Revision, ver int64, err error) {

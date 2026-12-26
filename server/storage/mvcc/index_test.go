@@ -23,6 +23,26 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
+func TestIndexPutMetadata(t *testing.T) {
+	ti := newTreeIndex(zaptest.NewLogger(t))
+	key := []byte("foo")
+	put := func(rev, wantCreated Revision, wantVersion int64) {
+		t.Helper()
+		created, version := ti.Put(key, rev)
+		require.Equal(t, wantCreated, created)
+		require.Equal(t, wantVersion, version)
+	}
+	first := Revision{Main: 2, Sub: 1}
+	put(first, first, 1)
+	put(Revision{Main: 3}, first, 2)
+	ti.Compact(3)
+	put(Revision{Main: 4}, first, 3)
+	require.NoError(t, ti.Tombstone(key, Revision{Main: 5}))
+	next := Revision{Main: 6}
+	put(next, next, 1)
+	put(Revision{Main: 7}, next, 2)
+}
+
 func TestIndexGet(t *testing.T) {
 	ti := newTreeIndex(zaptest.NewLogger(t))
 	ti.Put([]byte("foo"), Revision{Main: 2})

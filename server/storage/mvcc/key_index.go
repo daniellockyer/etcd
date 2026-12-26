@@ -77,7 +77,7 @@ type keyIndex struct {
 }
 
 // put puts a revision to the keyIndex.
-func (ki *keyIndex) put(lg *zap.Logger, main int64, sub int64) {
+func (ki *keyIndex) put(lg *zap.Logger, main int64, sub int64) (created Revision, version int64) {
 	rev := Revision{Main: main, Sub: sub}
 
 	if !rev.GreaterThan(ki.modified) {
@@ -100,6 +100,7 @@ func (ki *keyIndex) put(lg *zap.Logger, main int64, sub int64) {
 	g.revs = append(g.revs, rev)
 	g.ver++
 	ki.modified = rev
+	return g.created, g.ver
 }
 
 func (ki *keyIndex) restore(lg *zap.Logger, created, modified Revision, ver int64) {
