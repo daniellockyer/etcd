@@ -375,6 +375,32 @@ func TestSkippedRangeExecutionResponseHeaderRevision(t *testing.T) {
 	}
 }
 
+func TestCompareModRevisionSnapshot(t *testing.T) {
+	s, _ := setup(t, testSetup{})
+
+	key := []byte("pod")
+	matches := func(view mvcc.ReadView, rev int64) bool {
+		return applyCompare(view, &pb.Compare{
+			Key: key, Target: pb.Compare_MOD, Result: pb.Compare_EQUAL,
+			TargetUnion: &pb.Compare_ModRevision{ModRevision: rev},
+		})
+	}
+	require.True(t, matches(s, 0))
+	first := s.Put(key, []byte("first"), lease.NoLease)
+	s.Commit()
+	snapshot := s.Read(mvcc.ConcurrentReadTxMode, traceutil.TODO())
+	defer snapshot.End()
+
+	s.DeleteRange(key, nil)
+	require.True(t, matches(s, 0))
+	require.True(t, matches(snapshot, first))
+	next := s.Put(key, []byte("second"), lease.NoLease)
+	require.False(t, matches(s, first))
+	require.True(t, matches(s, next))
+	require.True(t, matches(snapshot, first))
+	require.False(t, matches(snapshot, next))
+}
+
 func TestReadonlyTxnError(t *testing.T) {
 	b, _ := betesting.NewDefaultTmpBackend(t)
 	defer betesting.Close(t, b)

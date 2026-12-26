@@ -271,7 +271,11 @@ func applyCompare(rv mvcc.ReadView, c *pb.Compare) bool {
 	// * rewrite rules for common patterns:
 	//	ex. "[a, b) createrev > 0" => "limit 1 /\ kvs > 0"
 	// * caching
-	rr, err := rv.Range(context.TODO(), c.Key, mkGteRange(c.RangeEnd), mvcc.RangeOptions{})
+	// A single-key revision check can use the index without decoding the
+	// previous value, which can be large on optimistic updates.
+	end := mkGteRange(c.RangeEnd)
+	opts := mvcc.RangeOptions{FastKeysOnly: end == nil && c.Target == pb.Compare_MOD}
+	rr, err := rv.Range(context.TODO(), c.Key, end, opts)
 	if err != nil {
 		return false
 	}
