@@ -16,6 +16,7 @@ package mvcc
 
 import (
 	"fmt"
+	"iter"
 	"math"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -83,18 +84,19 @@ func newWatcherBatch(wg *watcherGroup, evs []*mvccpb.Event) watcherBatch {
 
 	wb := make(watcherBatch)
 	for _, ev := range evs {
-		for w := range wg.watcherSetByKey(string(ev.Kv.Key)) {
+		for w := range wg.watchersForKey(string(ev.Kv.Key)) {
 			if ev.Kv.ModRevision >= w.minRev {
 				// don't double notify
-				wb.add(w, &mvccpb.Event{
-					Type:   ev.Type,
-					Kv:     ev.Kv,
-					PrevKv: ev.PrevKv,
-				})
+				wb.add(w, copyWatchEvent(ev))
 			}
 		}
 	}
 	return wb
+}
+
+// Each watcher may populate PrevKv independently.
+func copyWatchEvent(ev *mvccpb.Event) *mvccpb.Event {
+	return &mvccpb.Event{Type: ev.Type, Kv: ev.Kv, PrevKv: ev.PrevKv}
 }
 
 type watcherSet map[*watcher]struct{}
@@ -104,12 +106,6 @@ func (w watcherSet) add(wa *watcher) {
 		panic("add watcher twice!")
 	}
 	w[wa] = struct{}{}
-}
-
-func (w watcherSet) union(ws watcherSet) {
-	for wa := range ws {
-		w.add(wa)
-	}
 }
 
 func (w watcherSet) delete(wa *watcher) {
@@ -269,27 +265,25 @@ func (wg *watcherGroup) chooseAll(curRev, compactRev int64) int64 {
 	return minRev
 }
 
-// watcherSetByKey gets the set of watchers that receive events on the given key.
-func (wg *watcherGroup) watcherSetByKey(key string) watcherSet {
-	wkeys := wg.keyWatchers[key]
-	wranges := wg.ranges.Stab(adt.NewStringAffinePoint(key))
-
-	// zero-copy cases
-	switch {
-	case len(wranges) == 0:
-		// no need to merge ranges or copy; reuse single-key set
-		return wkeys
-	case len(wranges) == 0 && len(wkeys) == 0:
-		return nil
-	case len(wranges) == 1 && len(wkeys) == 0:
-		return wranges[0].Val.(watcherSet)
+// Each watcher belongs to exactly one key or range, so matching sets
+// are disjoint. Callers must not change the group during iteration.
+func (wg *watcherGroup) watchersForKey(key string) iter.Seq[*watcher] {
+	return func(yield func(*watcher) bool) {
+		for w := range wg.keyWatchers[key] {
+			if !yield(w) {
+				return
+			}
+		}
+		if wg.ranges.Len() == 0 {
+			return
+		}
+		wg.ranges.Visit(adt.NewStringAffinePoint(key), func(iv *adt.IntervalValue) bool {
+			for w := range iv.Val.(watcherSet) {
+				if !yield(w) {
+					return false
+				}
+			}
+			return true
+		})
 	}
-
-	// copy case
-	ret := make(watcherSet)
-	ret.union(wg.keyWatchers[key])
-	for _, item := range wranges {
-		ret.union(item.Val.(watcherSet))
-	}
-	return ret
 }
