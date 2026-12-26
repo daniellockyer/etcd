@@ -16,6 +16,7 @@ package wal
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -23,6 +24,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
@@ -69,6 +72,32 @@ func TestReadRecord(t *testing.T) {
 		}
 		rec = &walpb.Record{}
 	}
+}
+
+func TestLargeRecordBufferReuse(t *testing.T) {
+	var got, want bytes.Buffer
+	e := newEncoder(&got, 0, 0)
+	initial := len(e.buf)
+	var retained *byte
+	for i, size := range []int{initial, initial + 1, maxReusableRecordBytes + 1, 17} {
+		rec := &walpb.Record{Type: new(EntryType), Data: bytes.Repeat([]byte{byte(i + 1)}, size)}
+		require.NoError(t, e.encode(rec))
+		if i == 0 {
+			retained = &e.buf[0]
+		}
+		require.Same(t, retained, &e.buf[0])
+		require.Len(t, e.buf, maxReusableRecordBytes)
+
+		// Compare each frame, including zero padding after a larger record.
+		data, err := proto.Marshal(rec)
+		require.NoError(t, err)
+		frame, pad := encodeFrameSize(len(data))
+		require.NoError(t, binary.Write(&want, binary.LittleEndian, frame))
+		want.Write(data)
+		want.Write(make([]byte, pad))
+	}
+	require.NoError(t, e.flush())
+	require.True(t, bytes.Equal(want.Bytes(), got.Bytes()))
 }
 
 func TestWriteRecord(t *testing.T) {

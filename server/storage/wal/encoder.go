@@ -35,6 +35,10 @@ import (
 // distinguish between torn writes and ordinary data corruption.
 const walPageBytes = 8 * minSectorSize
 
+// Cover the default 1.5 MiB request limit plus Raft and WAL framing
+// without retaining arbitrarily large records.
+const maxReusableRecordBytes = 2 << 20
+
 type encoder struct {
 	mu sync.Mutex
 	bw *ioutil.PageWriter
@@ -73,23 +77,20 @@ func (e *encoder) encode(rec *walpb.Record) error {
 
 	e.crc.Write(rec.Data)
 	rec.Crc = new(e.crc.Sum32())
-	var (
-		data []byte
-		err  error
-	)
-
 	size := proto.Size(rec)
+	if size > len(e.buf) && size <= maxReusableRecordBytes {
+		e.buf = make([]byte, maxReusableRecordBytes)
+	}
+	buf := e.buf
+	if size > len(buf) {
+		// Leave room for alignment so padding cannot copy the entire record.
+		_, pad := encodeFrameSize(size)
+		buf = make([]byte, size+pad)
+	}
 	opts := proto.MarshalOptions{UseCachedSize: true}
-	if size > len(e.buf) {
-		data, err = proto.Marshal(rec)
-		if err != nil {
-			return err
-		}
-	} else {
-		data, err = opts.MarshalAppend(e.buf[:0], rec)
-		if err != nil {
-			return err
-		}
+	data, err := opts.MarshalAppend(buf[:0], rec)
+	if err != nil {
+		return err
 	}
 
 	data, lenField := prepareDataWithPadding(data)
