@@ -372,6 +372,43 @@ func TestStoreCompact(t *testing.T) {
 	}
 }
 
+func TestRestoreChunkMetadata(t *testing.T) {
+	kv := &mvccpb.KeyValue{
+		Key: []byte("pod"), CreateRevision: 3, ModRevision: 9, Version: 4,
+		Value: make([]byte, 4096), Lease: 42,
+	}
+	data, err := proto.Marshal(kv)
+	require.NoError(t, err)
+	ch := make(chan revKeyValue, 1)
+	leases := make(map[string]lease.LeaseID)
+	restoreChunk(zap.NewNop(), ch, [][]byte{newTestRevBytes(Revision{Main: 9})}, [][]byte{data}, leases)
+	clear(data) // The index must own its key after the backend read transaction ends.
+	got := <-ch
+	kv.Value = nil
+	require.Empty(t, cmp.Diff(kv, got.kv, protocmp.Transform()))
+	require.Equal(t, lease.LeaseID(42), leases["pod"])
+}
+
+func FuzzUnmarshalRestoreKV(f *testing.F) {
+	f.Add([]byte("\x0a\x01k\x2a\x01v\x30\x07")) // lease after value
+	f.Add([]byte("\x2a\x01v\x0a\x01k"))         // value first
+	f.Add([]byte("\x0a\x01k\x2a\x01v\x0a\x01z"))
+	f.Add([]byte("\x2a\x02v"))         // truncated value
+	f.Add([]byte("\x2a\x01v\x30\x80")) // truncated lease
+	f.Fuzz(func(t *testing.T, data []byte) {
+		want, got := &mvccpb.KeyValue{}, &mvccpb.KeyValue{}
+		wantErr := proto.Unmarshal(data, want)
+		err := unmarshalRestoreKV(data, got)
+		if wantErr != nil {
+			require.Error(t, err)
+			return
+		}
+		require.NoError(t, err)
+		want.Value, got.Value = nil, nil
+		require.True(t, proto.Equal(want, got))
+	})
+}
+
 func TestStoreRestore(t *testing.T) {
 	lg := zaptest.NewLogger(t)
 	s := newFakeStore(lg)
