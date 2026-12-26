@@ -26,7 +26,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -338,6 +340,64 @@ func TestSyncWatchers(t *testing.T) {
 			t.Fatalf("unexpected events (-want +got):\n%s", diff)
 		}
 	}
+}
+
+func TestSparseWatchEvents(t *testing.T) {
+	wg := newWatcherGroup()
+	wg.add(&watcher{key: []byte("pod/"), end: []byte("pod0")})
+	marshal := func(kv *mvccpb.KeyValue) []byte {
+		data, err := proto.Marshal(kv)
+		require.NoError(t, err)
+		return data
+	}
+	miss := marshal(&mvccpb.KeyValue{Key: []byte("other")})
+	put := &mvccpb.KeyValue{Key: []byte("pod/a"), ModRevision: 4, Value: []byte("value")}
+	del := &mvccpb.KeyValue{Key: put.Key}
+	vals := [][]byte{
+		miss, miss,
+		append(marshal(put), miss...),
+		append(miss, marshal(put)...),
+		marshal(del),
+	}
+	revs := make([][]byte, len(vals))
+	for i := range revs {
+		revs[i] = BucketKeyToBytes(newBucketKey(int64(i+1), 0, i == 4), NewRevBytes())
+	}
+	got := kvsToEvents(zap.NewNop(), &wg, revs, vals)
+	// No event may retain borrowed backend memory after the read lock is released.
+	for _, v := range vals {
+		clear(v)
+	}
+	want := []*mvccpb.Event{
+		{Type: mvccpb.Event_PUT, Kv: put},
+		{Type: mvccpb.Event_DELETE, Kv: &mvccpb.KeyValue{Key: put.Key, ModRevision: 5}},
+	}
+	require.Empty(t, cmp.Diff(want, got, protocmp.Transform()))
+}
+
+func TestSparseWatchMalformedValue(t *testing.T) {
+	wg := newWatcherGroup()
+	wg.add(&watcher{key: []byte("pod")})
+	miss, err := proto.Marshal(&mvccpb.KeyValue{Key: []byte("other")})
+	require.NoError(t, err)
+	require.PanicsWithValue(t, "failed to unmarshal mvccpb.KeyValue", func() {
+		kvsToEvents(zap.NewNop(), &wg, nil, [][]byte{miss, append(miss, 0xff)})
+	})
+}
+
+func FuzzWatchKey(f *testing.F) {
+	f.Add([]byte("\x0a\x01a\x2a\x01v\x0a\x01b"))
+	f.Add([]byte("\x2a\x01v\x0a\x01a"))
+	f.Add([]byte("\x0a\x01a\xff"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		key, ok := watchKey(data)
+		if !ok {
+			return
+		}
+		kv := &mvccpb.KeyValue{}
+		require.NoError(t, proto.Unmarshal(data, kv))
+		require.Equal(t, string(kv.Key), string(key))
+	})
 }
 
 func TestRangeEvents(t *testing.T) {

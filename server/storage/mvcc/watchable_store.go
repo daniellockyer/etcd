@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -442,15 +443,49 @@ type contains interface {
 	contains(string) bool
 }
 
+// watchKey borrows the key from an encoded mvccpb.KeyValue. Read the entire
+// message because the last occurrence of a singular bytes field wins.
+// Fall back to Unmarshal on invalid input so corruption is still reported.
+func watchKey(data []byte) (key []byte, ok bool) {
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 || !num.IsValid() {
+			return nil, false
+		}
+		data = data[n:]
+		if num == 1 && typ == protowire.BytesType {
+			key, n = protowire.ConsumeBytes(data)
+		} else {
+			n = protowire.ConsumeFieldValue(num, typ, data)
+		}
+		if n < 0 {
+			return nil, false
+		}
+		data = data[n:]
+	}
+	return key, true
+}
+
 // kvsToEvents gets all events for the watchers from all key-value pairs
 func kvsToEvents(lg *zap.Logger, c contains, revs, vals [][]byte) (evs []*mvccpb.Event) {
 	for i, v := range vals {
+		// Avoid copying unrelated values when most records so far didn't
+		// match. Dense watches can unmarshal directly without a second scan.
+		matched := false
+		if 2*len(evs) < i {
+			if key, ok := watchKey(v); ok {
+				if !c.contains(string(key)) {
+					continue
+				}
+				matched = true
+			}
+		}
 		kv := &mvccpb.KeyValue{}
 		if err := proto.Unmarshal(v, kv); err != nil {
 			lg.Panic("failed to unmarshal mvccpb.KeyValue", zap.Error(err))
 		}
 
-		if !c.contains(string(kv.Key)) {
+		if !matched && !c.contains(string(kv.Key)) {
 			continue
 		}
 
